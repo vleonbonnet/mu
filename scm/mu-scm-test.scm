@@ -21,6 +21,14 @@
     (test-equal 50000 (assoc-ref info 'batch-size))
     (test-equal 100000000 (assoc-ref info 'max-message-size)))
 
+  ;; argument checking
+  (test-error 'wrong-type-arg (cfind 123))
+  (test-error 'misc-error (cfind "("))                  ;; invalid regexp
+  (test-error 'misc-error (mfind "" #:sort-field 'body)) ;; not sortable
+  (test-equal 19 (length (mfind "" #:sort-field 'subject)))
+  ;; time_t beyond 2038 should be accepted
+  (test-equal 0 (length (cfind "" #:after 3000000000)))
+
   (test-end "test-store"))
 
 (define (test-basic-mfind)
@@ -229,14 +237,40 @@
     ;;(write-to-file (list-ref (mime-parts msg) 1))
     (test-end "test-message-new")))
 
+(define (test-message-rfc822-part)
+  ;; message/rfc822 parts are not GMimeParts; check we handle them.
+  (test-begin "test-message-rfc822-part")
+  (let* ((msg (make-message (format #f "~a/testdir2/wom_bat/cur/rfc822.1"
+				    (getenv "MU_TESTDATADIR"))))
+	 (parts (mime-parts msg))
+	 (part (list-ref parts 1)))
+    (test-equal 2 (length parts))
+    (test-equal "message/rfc822" (assoc-ref (mime-part->alist part) 'content-type))
+    (test-equal "hopjesvla.eml" (filename part))
+    (test-equal "Return-Path: <cuux@example.com>"
+      (get-string-n (make-port part) 31))
+    (test-equal "Return-Path: <cuux@example.com>"
+      (get-string-n (make-port part #:decode? #f) 31)))
+  (test-end "test-message-rfc822-part"))
+
+;; scripts are eval'd in their own module, so this shouldn't break:
+(define (path . _) "/non-existent")
+
+(define (test-user-module)
+  (test-begin "test-user-module")
+  (test-equal "Motörhead" (header (car (mfind "from:testmu@testmu.xx")) "Subject"))
+  (test-assert (label? (car (mfind "label:performance")) "performance"))
+  (test-end "test-user-module"))
+
 (define (test-options)
   (test-begin "test-options")
   (let ((opts %options))
     (test-assert (>= (length opts) 4))
-    (test-equal (assoc-ref opts 'quiet) #f)
-    (test-equal (assoc-ref opts 'debug) #f)
-    (test-equal (assoc-ref opts 'verbose) #f)
-    (test-equal (assoc-ref opts 'muhome) #f))
+    ;; use assq, so we fail for non-existent keys
+    (test-equal '(quiet? . #f) (assq 'quiet? opts))
+    (test-equal '(debug? . #f) (assq 'debug? opts))
+    (test-equal '(verbose? . #f) (assq 'verbose? opts))
+    (test-equal '(mu-home . #f) (assq 'mu-home opts)))
   (test-end "test-options"))
 
 (define (test-helpers)
@@ -281,6 +315,8 @@
       (test-message-labels)
       (test-match-contact)
       (test-message-new)
+      (test-message-rfc822-part)
+      (test-user-module)
       (test-options)
       (test-helpers)
 

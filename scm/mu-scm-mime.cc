@@ -20,8 +20,8 @@
 #include "mu-scm-types.hh"
 #include "message/mu-message.hh"
 #include "message/mu-mime-object.hh"
-#include <mutex>
 #include <cstdio>
+#include <memory>
 
 using namespace Mu;
 using namespace Mu::Scm;
@@ -92,59 +92,53 @@ make_mime_stream_port_type()
 	return ptype;
 }
 
-static GMimePart*
-part_from_scm(SCM scm, const char *func, int pos)
+static GMimeObject*
+object_from_scm(SCM scm, const char *func, int pos)
 {
 	if (!SCM_IS_A_P(scm, mime_part_type))
 		throw ScmError{ScmError::Id::WrongType, func, pos, scm, "mime-part"};
 
-	return GMIME_PART(reinterpret_cast<GMimePart*>(scm_foreign_object_ref(scm, 0)));
+	return GMIME_OBJECT(reinterpret_cast<GMimeObject*>(scm_foreign_object_ref(scm, 0)));
 }
 
-static GMimeStream*
+namespace {
+constexpr auto port_func{"make-mime-stream-port"};
+
+struct GObjectUnref {
+	void operator()(gpointer obj) const { g_object_unref(obj); }
+};
+using StreamPtr = std::unique_ptr<GMimeStream, GObjectUnref>;
+} // namespace
+
+static StreamPtr
 get_decoded_stream(GMimePart *part)
 {
 	auto wrapper{g_mime_part_get_content(part)};
 	if (!wrapper)
-		throw ScmError{"make-make-mime-stream-port",
-			"failed to create data-wrapper"};
+		throw ScmError{port_func, "failed to create data-wrapper"};
 
-	auto stream{g_mime_stream_mem_new()};
+	StreamPtr stream{g_mime_stream_mem_new()};
 	if (!stream)
-		throw ScmError{"make-make-mime-stream-port",
-			"failed to create mem-stream"};
+		throw ScmError{port_func, "failed to create mem-stream"};
 
-	const auto res{g_mime_data_wrapper_write_to_stream(wrapper, stream)};
-	if (res < 0) {
-		g_object_unref(stream);
-		throw ScmError{"make-make-mime-stream-port",
-			"failed to write to stream"};
-	}
+	if (g_mime_data_wrapper_write_to_stream(wrapper, stream.get()) < 0)
+		throw ScmError{port_func, "failed to write to stream"};
 
 	return stream;
 }
 
-static GMimeStream*
-get_stream(GMimePart *part, bool content_only)
+static StreamPtr
+get_stream(GMimeObject *obj, bool content_only)
 {
-	auto stream = g_mime_stream_mem_new();
+	StreamPtr stream{g_mime_stream_mem_new()};
 	if (!stream)
-		throw ScmError{"make-mime-stream-port",
-			"failed to create mem-stream"};
+		throw ScmError{port_func, "failed to create mem-stream"};
 
-	ssize_t res{};
-	if (content_only)  // content-only
-		res = g_mime_object_write_content_to_stream(
-			GMIME_OBJECT(part), {}, stream);
-	else // with headers
-		res = g_mime_object_write_to_stream(
-			GMIME_OBJECT(part), {}, stream);
-
-	if (res < 0) {
-		g_object_unref(stream);
-		throw ScmError{"make-mime-stream-port",
-			"failed to write to stream"};
-	}
+	const auto res = content_only ?
+		g_mime_object_write_content_to_stream(obj, {}, stream.get()) :
+		g_mime_object_write_to_stream(obj, {}, stream.get()); // with headers
+	if (res < 0)
+		throw ScmError{port_func, "failed to write to stream"};
 
 	return stream;
 }
@@ -152,10 +146,9 @@ get_stream(GMimePart *part, bool content_only)
 /**
  * Create a port for the mime-part
  *
- * @param mime_obj mime object (foreign object)
+ * @param mime_part_scm mime object (foreign object)
  * @param content_only_scm whether to not include headers
- * @param decode_scm whether to decode content
- * (must be false if decode_scm is true)
+ * @param decode_scm whether to decode content (implies content_only)
  *
  * @return SCM for mime stream port
  */
@@ -163,39 +156,32 @@ static SCM
 subr_make_mime_stream_port(SCM mime_part_scm, SCM content_only_scm,
 			   SCM decode_scm)
 {
+	return guarded_subr([&]()->SCM {
+		auto obj = object_from_scm(mime_part_scm, port_func, 1);
+		const auto content_only{from_scm<bool>(content_only_scm, port_func, 2)};
+		const auto decode{from_scm<bool>(decode_scm, port_func, 3)};
 
-	constexpr auto func{"make-mime-stream-port"};
-	GMimeStream *stream{};
-	try {
-		auto part = part_from_scm(mime_part_scm, func, 1);
-		const auto content_only{from_scm<bool>(content_only_scm,
-						       func, 2)};
-		const auto decode{from_scm<bool>(decode_scm,
-						 func, 3)};
-		if (decode)
-			stream = get_decoded_stream(part);
-		else
-			stream = get_stream(part, content_only);
+		// only leaf parts have (transfer-)encoded content to
+		// decode; for others (e.g., message/rfc822 parts), just
+		// get the content.
+		auto stream = (decode && GMIME_IS_PART(obj)) ?
+			get_decoded_stream(GMIME_PART(obj)) :
+			get_stream(obj, decode || content_only);
 
-		if (const auto res = g_mime_stream_reset(stream); res != 0)
-			throw ScmError{func, "failed to reset stream"};
+		if (g_mime_stream_reset(stream.get()) != 0)
+			throw ScmError{port_func, "failed to reset stream"};
 
+		// the port takes ownership of the stream (see the port-close
+		// handler).
 		return scm_c_make_port(mime_stream_port_type, SCM_RDNG,
-				       reinterpret_cast<scm_t_bits>(stream));
-	} catch (const ScmError& err) {
-		if (stream)
-			g_object_unref(stream);
-		err.throw_scm();
-	}
-
-	return SCM_UNSPECIFIED;
+				       reinterpret_cast<scm_t_bits>(stream.release()));
+	});
 }
 
-
 SCM
-Mu::Scm::to_scm(GMimePart *part)
+Mu::Scm::to_scm(GMimeObject *obj)
 {
-	return scm_make_foreign_object_1(mime_part_type, g_object_ref(part));
+	return scm_make_foreign_object_1(mime_part_type, g_object_ref(obj));
 }
 
 SCM
@@ -251,8 +237,8 @@ Mu::Scm::init_mime()
 		scm_list_1(make_symbol("data")),
 		[](SCM scm) { // finalizer
 			g_object_unref(
-				GMIME_PART(reinterpret_cast<GMimePart*>(
-						   scm_foreign_object_ref(scm, 0))));
+				GMIME_OBJECT(reinterpret_cast<GMimeObject*>(
+						     scm_foreign_object_ref(scm, 0))));
 		});
 
 	mime_stream_port_type = make_mime_stream_port_type();

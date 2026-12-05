@@ -55,6 +55,7 @@
 	    subject
 
 	    labels
+	    label?
             match-label?
 
             tags
@@ -245,7 +246,7 @@ This is specific for message plists."
  '<mime-part>
  "A <mime-part> represents the information about a message's MIME-part.
 It has a few slots:
-  - cc-mimepart: a 'foreign object' wrapping a GMimePart*
+  - cc-mimepart: a 'foreign object' wrapping a GMimeObject* (usually a GMimePart)
   - alist: the association-list representation of the MIME-part.")
 
 (define* (make-port mime-part #:key (content-only? #t) (decode? #t))
@@ -461,7 +462,7 @@ RX can be either a string or a regex object."
 
 (define-method (match-label? (message <message>) regexp)
   "Do the message's labels match regular expression REGEXP?
-LABS is either a label or a list of labels."
+REGEXP is either a string or a regexp object."
   (match-strlist? (labels message) regexp))
 
 (define-method (tags (message <message>))
@@ -688,7 +689,7 @@ The query is mandatory, the other (keyword) arguments are optional.
     #:store       %default-store. Leave at default.
     #:related?    include related messages?  Default: false
     #:skip-dups?  skip duplicates? Default: false
-    #:sort-field? field to sort by, a symbol. Default: date
+    #:sort-field  field to sort by, a symbol. Default: date
     #:reverse?    sort in descending order (z-a)
     #:max-results max. number of matches. Default: false (unlimited))."
     (map (lambda (data)
@@ -856,8 +857,8 @@ UTC time.
 (define (mlog level frmstr . args)
   "Log to the mu logger.
 
-LEVEL is the logging-level, a symbol one of:
-  debug, info, warning, critical
+LEVEL is the logging-level, one of:
+  level-debug, level-info, level-warning, level-critical
 
 FRMSTR is a format string like `(format)', and the ARGS are the parameters for
 that format string."

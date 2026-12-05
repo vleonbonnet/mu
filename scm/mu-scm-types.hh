@@ -37,8 +37,6 @@ void init_store(const Mu::Store& store);
 
 /**
  * Initialize SCM/Message support.
- *
- * @param store a store
  */
 void init_message();
 
@@ -70,13 +68,14 @@ SCM to_scm(size_t idx, const MessagePart& part);
 
 
 /**
- * Convert a GMimePart* to an SCM (alist)
+ * Convert a GMimeObject* (e.g., a GMimePart or GMimeMessagePart) to an SCM
+ * foreign object, which takes a reference to it.
  *
- * @param obj a mime part
+ * @param obj a mime object
  *
  * @return SCM
  */
-SCM to_scm(GMimePart *part);
+SCM to_scm(GMimeObject *obj);
 
 
 } // Mu::Scm

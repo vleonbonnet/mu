@@ -90,7 +90,7 @@ init_configuration()
 
 		switch(prop.type) {
 		case Config::Type::Boolean:
-			conf = alist_add(conf, make_symbol(mu_format("{}?", prop.name, "?")),
+			conf = alist_add(conf, make_symbol(mu_format("{}?", prop.name)),
 					 Config::decode<Config::Type::Boolean>(*val));
 			break;
 		case Config::Type::String:
@@ -148,22 +148,22 @@ init_misc()
 }
 
 static SCM
-subr_cc_log(SCM level_scm, SCM str_scm) try {
-	constexpr auto func{"cc-log"};
+subr_cc_log(SCM level_scm, SCM str_scm)
+{
+	return guarded_subr([&]()->SCM {
+		constexpr auto func{"cc-log"};
 
-	const auto level{static_cast<GLogLevelFlags>(from_scm<int>(level_scm, func, 1))};
-	if (level != G_LOG_LEVEL_CRITICAL && level != G_LOG_LEVEL_WARNING &&
-		level != G_LOG_LEVEL_INFO && level != G_LOG_LEVEL_DEBUG)
-		throw ScmError{ScmError::Id::WrongType, func, 1, level_scm, "level"};
+		const auto level{static_cast<GLogLevelFlags>(from_scm<int>(level_scm, func, 1))};
+		if (level != G_LOG_LEVEL_CRITICAL && level != G_LOG_LEVEL_WARNING &&
+			level != G_LOG_LEVEL_INFO && level != G_LOG_LEVEL_DEBUG)
+			throw ScmError{ScmError::Id::WrongType, func, 1, level_scm, "level"};
 
-	const auto str{from_scm<std::string>(str_scm, func, 2)};
+		const auto str{from_scm<std::string>(str_scm, func, 2)};
 
-	g_log("mu-scm", level, "%s", str.c_str());
+		g_log("mu-scm", level, "%s", str.c_str());
 
-	return SCM_UNSPECIFIED;
-
-} catch (const ScmError& err) {
-	err.throw_scm();
+		return SCM_UNSPECIFIED;
+	});
 }
 
 static void
@@ -260,10 +260,15 @@ scm_to_display_string(SCM obj)
 std::string
 format_condition(SCM key, SCM args)
 {
-	// Attempt to massage guile error into something printable.
-	if (scm_is_true(scm_list_p(args)) && scm_is_true(scm_eq_p(scm_length(args), scm_from_int(4))) &&
-	    scm_is_string(scm_cadr(args))) {
-		const SCM formatted{scm_simple_format(SCM_BOOL_F, scm_cadr(args), scm_caddr(args))};
+	// Attempt to massage guile error into something printable. Errors
+	// raised through scm-error have args (subr message format-args rest);
+	// format-args may be #f (e.g., scm_misc_error(..., SCM_BOOL_F)), and
+	// we must not raise a new error here (we're in the handler).
+	if (scm_ilength(args) == 4 && scm_is_string(scm_cadr(args))) {
+		const SCM msg{scm_cadr(args)};
+		const SCM fargs{scm_caddr(args)};
+		const SCM formatted{scm_ilength(fargs) >= 0 ?
+			scm_simple_format(SCM_BOOL_F, msg, fargs) : msg};
 		return scm_to_display_string(key) + ": " + scm_to_display_string(formatted);
 	}
 
@@ -304,6 +309,36 @@ guarded(const std::function<void()>& fn)
 		return Err(Error::Code::Script, "{}", caught.message);
 
 	return Ok();
+}
+
+/**
+ * Create a fresh user-module that uses the public interface of (mu).
+ *
+ * Scripts and expressions are evaluated in such a module, so their top-level
+ * definitions cannot override mu's bindings
+ */
+SCM
+make_user_module()
+{
+	return scm_c_eval_string_in_module(
+		"(let ((mod (make-fresh-user-module)))"
+		"  (module-use! mod (resolve-interface '(mu)))"
+		"  mod)", mu_mod);
+}
+
+/**
+ * Get the result of a guarded() call that ran inside scm_with_guile()
+ *
+ * if there is no result, some non-local exit escaped guarded(), so report an
+ * error
+ */
+Result<void>
+guarded_result(const std::optional<Result<void>>& res)
+{
+	if (res)
+		return *res;
+	else
+		return Err(Error::Code::Script, "unhandled scheme error");
 }
 
 } // namespace
@@ -382,7 +417,7 @@ ensure_booted(const Mu::Store& store, const Mu::Options& opts)
 		scm_with_guile(boot_trampoline, &mu_data);
 	});
 
-	return *guile_boot_result;
+	return guarded_result(guile_boot_result);
 }
 
 namespace {
@@ -458,7 +493,7 @@ run_script_trampoline(void *data)
 
 	sd.result.emplace(guarded([&]{
 
-		scm_set_current_module(mu_mod);
+		scm_set_current_module(make_user_module());
 		scm_c_primitive_load(sd.script_path.c_str());
 
 		if (!sd.run_main)
@@ -494,7 +529,7 @@ Mu::Scm::run_script(const Mu::Store& store, const Mu::Options& opts,
 	ScriptData sd{script_path, opts.scm.params, run_main, {}};
 	scm_with_guile(run_script_trampoline, &sd);
 
-	return *sd.result;
+	return guarded_result(sd.result);
 }
 
 namespace {
@@ -510,7 +545,7 @@ run_eval_trampoline(void *data)
 	auto& ed{*reinterpret_cast<EvalData*>(data)};
 
 	ed.result.emplace(guarded([&]{
-		scm_c_eval_string_in_module(ed.expr.c_str(), mu_mod);
+		scm_c_eval_string_in_module(ed.expr.c_str(), make_user_module());
 	}));
 
 	return nullptr;
@@ -527,7 +562,7 @@ Mu::Scm::run_eval(const Mu::Store& store, const Mu::Options& opts, const std::st
 	EvalData ed{expr, {}};
 	scm_with_guile(run_eval_trampoline, &ed);
 
-	return *ed.result;
+	return guarded_result(ed.result);
 }
 
 
@@ -577,6 +612,27 @@ test_scm_script()
 	}
 
 	Mu::Options opts{};
+
+	// note: run these before run_script, since the test script exits.
+	{
+		assert_valid_result(Mu::Scm::run_eval(*store, opts, "(mcount)"));
+
+		// errors raised from C++ (scm_misc_error) used to crash the
+		// error handler.
+		const auto res = Mu::Scm::run_eval(*store, opts, "(make-message \"/nonexistent\")");
+		g_assert_false(!!res);
+		g_assert_true(res.error().code() == Error::Code::Script);
+		g_assert_true(std::string{res.error().what()}.find("failed to create message")
+			      != std::string::npos);
+
+		// evaluate in a user-module; the definition of 'path' should
+		// not clobber mu's own.
+		assert_valid_result(Mu::Scm::run_eval(*store, opts,
+		       "(begin (define (path . _) \"/oops\")"
+		       "  (unless (header (car (mfind \"from:testmu@testmu.xx\")) \"Subject\")"
+		       "    (error \"no subject\")))"));
+	}
+
 	{
 		const auto script_path{join_paths(MU_SCM_SRCDIR, "mu-scm-test.scm")};
 		const auto res = Mu::Scm::run_script(*store, opts, script_path, true/*run main*/);
